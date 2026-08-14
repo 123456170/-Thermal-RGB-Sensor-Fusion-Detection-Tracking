@@ -1,10 +1,10 @@
 """
 ================================================================================
- Thermal + RGB Sensor-Fusion Detection & Tracking — Streamlit live demo (v3)
+ Thermal + RGB Sensor-Fusion Detection & Tracking — Streamlit live demo (v4)
 ================================================================================
  Run:  streamlit run app.py
- Fixes in v3: IDs visible from first detection (min_hits=1), thermal detector
- works on the raw heat channel (colormap-independent), live diagnostics.
+ v4: bulletproof ThermalSimulator API — render() ALWAYS returns
+     (colored_image, heat_channel); defensive unpacking everywhere.
 ================================================================================
 """
 
@@ -127,28 +127,43 @@ class Detection:
 
 
 # ----------------------------------------------------------------------------
-# Simulated thermal feed (returns colored image AND raw heat channel)
+# Simulated thermal feed — render() ALWAYS returns (colored, heat)
 # ----------------------------------------------------------------------------
 class ThermalSimulator:
+    """RGB -> pseudo-thermal (JET/INFERNO + dark-region inversion).
+    Always returns a tuple: (colored_image, raw_heat_channel)."""
+
     def __init__(self, colormap=None, dark_thresh=28, noise_sigma=3.5):
         self.colormap = colormap if colormap is not None else cv2.COLORMAP_INFERNO
         self.dark_thresh = dark_thresh
         self.noise_sigma = noise_sigma
 
-    def render(self, rgb: np.ndarray, return_heat: bool = False):
+    def render(self, rgb: np.ndarray):
         gray = cv2.cvtColor(rgb, cv2.COLOR_BGR2GRAY)
         gray = cv2.GaussianBlur(gray, (5, 5), 0)
         heat = gray.copy()
         dark = heat < self.dark_thresh
         heat[dark] = 255 - heat[dark]               # dark-region inversion (demo artifact)
-        heat_out = heat.copy() if return_heat else None
+        heat_out = heat.copy()
         colored = cv2.applyColorMap(heat, self.colormap)
         noise = np.random.normal(0.0, self.noise_sigma, colored.shape)
         colored = np.clip(colored.astype(np.float32) + noise, 0, 255).astype(np.uint8)
         colored = cv2.GaussianBlur(colored, (3, 3), 0)
-        if return_heat:
-            return colored, heat_out
-        return colored
+        return colored, heat_out
+
+
+def safe_thermal_render(tsim, frame_full):
+    """Defensive wrapper: always returns (thermal_img, heat_gray), no matter what."""
+    try:
+        out = tsim.render(frame_full)
+        if isinstance(out, tuple) and len(out) == 2:
+            return out[0], out[1]
+        return out, None
+    except TypeError:
+        # ultra-safe fallback: plain grayscale colormap pipeline
+        heat_gray = cv2.GaussianBlur(cv2.cvtColor(frame_full, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+        thermal_img = cv2.applyColorMap(heat_gray, cv2.COLORMAP_INFERNO)
+        return thermal_img, heat_gray
 
 
 class YoloDetector:
@@ -196,10 +211,10 @@ class BlobDetector:
         if self.mode == "thermal":
             gray = heat if heat is not None else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             thr, mask = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-            if thr < 30:   # degenerate split -> fall back to fixed threshold
+            if thr < 30:
                 thr, mask = cv2.threshold(gray, 60, 255, cv2.THRESH_BINARY)
             coverage = float(mask.mean()) / 255.0
-            if coverage < 0.002 or coverage > 0.60:   # nothing hot, or everything hot
+            if coverage < 0.002 or coverage > 0.60:
                 return []
         else:
             mask = self.bgsub.apply(frame)
@@ -603,7 +618,7 @@ def render_demo_video(seconds=120, fps=15, progress_cb=None):
         frame = scene.render(t)
         k = darkness_at(rt, seconds)
         rgb_stream = frame if k >= 0.999 else darken_frame(frame, k)
-        thermal_img, heat_gray = tsim.render(frame, return_heat=True)
+        thermal_img, heat_gray = safe_thermal_render(tsim, frame)
 
         rgb_dets = rgb_det.detect(rgb_stream)
         th_dets = th_det.detect(thermal_img, heat=heat_gray)
@@ -721,7 +736,7 @@ def run_chunk(ctx):
             ss["status_ph"].error("Webcam unavailable — switch to the built-in demo scene.")
             break
 
-        thermal_img, heat_gray = ctx["thermal_sim"].render(frame_full, return_heat=True)
+        thermal_img, heat_gray = safe_thermal_render(ctx["thermal_sim"], frame_full)
         rgb_stream = darken_frame(frame_full, NIGHT_FACTOR) if ss.night else frame_full
 
         rgb_dets = ctx["rgb_det"].detect(rgb_stream)
