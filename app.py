@@ -1,24 +1,10 @@
 """
 ================================================================================
- Thermal + RGB Sensor-Fusion Detection & Tracking — Streamlit live demo
+ Thermal + RGB Sensor-Fusion Detection & Tracking — Streamlit live demo (v3)
 ================================================================================
  Run:  streamlit run app.py
-
- Pipeline (single file, organized as the 6 logical modules):
-   SyntheticDemoScene  -> auto-loaded demo data (works with zero hardware)
-   ThermalSimulator    -> SIMULATED thermal from RGB (JET/INFERNO colormap +
-                          brightness inversion in dark regions). DEMO ONLY.
-   YoloDetector        -> YOLO11n (ultralytics), shared by both modalities
-   BlobDetector        -> dependency-free fallback (heat threshold / motion)
-   Calibrator          -> 4+ point homography: thermal coords -> RGB coords
-   FusionEngine        -> late fusion: IoU match -> merge + confidence boost;
-                          unmatched detections from EITHER modality are kept
-   ByteTracker         -> ByteTrack-style two-stage association + IDs
-   draw helpers        -> visualization (green=fused, blue=thermal, yellow=rgb)
-
- Controls:
-   * Sidebar toggle or key "D" -> low-light stress test (darkens RGB only)
-   * Sidebar -> Export 2-minute demo video (MP4)
+ Fixes in v3: IDs visible from first detection (min_hits=1), thermal detector
+ works on the raw heat channel (colormap-independent), live diagnostics.
 ================================================================================
 """
 
@@ -53,12 +39,11 @@ st.set_page_config(page_title="Thermal+RGB Fusion Tracker", page_icon="🔥", la
 FRAME_W, FRAME_H = 640, 360
 TARGET_FPS = 15
 FRAME_BUDGET = 1.0 / TARGET_FPS
-CHUNK_FRAMES = 45          # ~3s per Streamlit rerun -> far less flicker/jumping
-NIGHT_FACTOR = 0.035       # RGB gain in low-light stress test
+CHUNK_FRAMES = 45          # ~3s per Streamlit rerun -> less flicker
+NIGHT_FACTOR = 0.035
 
-# BGR colors: green = fused/both, blue = thermal-only, yellow = RGB-only
 COLOR_FUSED = (0, 220, 0)
-COLOR_THERMAL_ONLY = (255, 128, 0)     # renders as sky-blue (BGR)
+COLOR_THERMAL_ONLY = (255, 128, 0)     # sky-blue in BGR
 COLOR_RGB_ONLY = (0, 255, 255)
 SOURCE_COLORS = {"fused": COLOR_FUSED, "thermal": COLOR_THERMAL_ONLY, "rgb": COLOR_RGB_ONLY}
 
@@ -66,7 +51,7 @@ DEFAULT_CAL_PTS = "80,40\n560,40\n560,320\n80,320"
 
 
 # ----------------------------------------------------------------------------
-# Geometry utilities (calibration.py helpers)
+# Geometry utilities
 # ----------------------------------------------------------------------------
 def iou_box(a, b) -> float:
     ax1, ay1, ax2, ay2 = a
@@ -80,7 +65,6 @@ def iou_box(a, b) -> float:
 
 
 def warp_box(box_xyxy, H):
-    """Map a box from thermal-frame coords into RGB-frame coords via H."""
     if H is None:
         return list(box_xyxy)
     x1, y1, x2, y2 = box_xyxy
@@ -106,8 +90,6 @@ def parse_points(text: str):
 
 
 class Calibrator:
-    """One-time cross-modal calibration: homography thermal -> RGB frame."""
-
     def __init__(self):
         self.H = np.eye(3, dtype=np.float64)
         self.error = 0.0
@@ -129,9 +111,6 @@ class Calibrator:
         return warp_box(box, self.H)
 
 
-# ----------------------------------------------------------------------------
-# Detection dataclass
-# ----------------------------------------------------------------------------
 @dataclass
 class Detection:
     x1: float
@@ -139,7 +118,7 @@ class Detection:
     x2: float
     y2: float
     conf: float
-    source: str = "unknown"   # 'rgb' | 'thermal' | 'fused'
+    source: str = "unknown"
     cls: str = "object"
 
     @property
@@ -148,37 +127,36 @@ class Detection:
 
 
 # ----------------------------------------------------------------------------
-# thermal_detector.py : simulated thermal feed + detectors
+# Simulated thermal feed (returns colored image AND raw heat channel)
 # ----------------------------------------------------------------------------
 class ThermalSimulator:
-    """RGB -> pseudo-thermal. JET/INFERNO colormap + brightness inversion in
-    dark regions + sensor noise. Clearly labeled SIMULATED in the UI."""
-
     def __init__(self, colormap=None, dark_thresh=28, noise_sigma=3.5):
         self.colormap = colormap if colormap is not None else cv2.COLORMAP_INFERNO
         self.dark_thresh = dark_thresh
         self.noise_sigma = noise_sigma
 
-    def render(self, rgb: np.ndarray) -> np.ndarray:
+    def render(self, rgb: np.ndarray, return_heat: bool = False):
         gray = cv2.cvtColor(rgb, cv2.COLOR_BGR2GRAY)
         gray = cv2.GaussianBlur(gray, (5, 5), 0)
         heat = gray.copy()
         dark = heat < self.dark_thresh
-        heat[dark] = 255 - heat[dark]                 # brightness inversion (demo artifact)
+        heat[dark] = 255 - heat[dark]               # dark-region inversion (demo artifact)
+        heat_out = heat.copy() if return_heat else None
         colored = cv2.applyColorMap(heat, self.colormap)
         noise = np.random.normal(0.0, self.noise_sigma, colored.shape)
         colored = np.clip(colored.astype(np.float32) + noise, 0, 255).astype(np.uint8)
-        return cv2.GaussianBlur(colored, (3, 3), 0)
+        colored = cv2.GaussianBlur(colored, (3, 3), 0)
+        if return_heat:
+            return colored, heat_out
+        return colored
 
 
 class YoloDetector:
-    """YOLO11 detector (one shared model can serve both modalities)."""
-
     def __init__(self, model, source: str):
         self.model = model
         self.source = source
 
-    def detect(self, frame: np.ndarray) -> List[Detection]:
+    def detect(self, frame: np.ndarray, heat: np.ndarray = None) -> List[Detection]:
         out: List[Detection] = []
         try:
             res = self.model.predict(frame, verbose=False, conf=0.20, iou=0.5)
@@ -197,10 +175,8 @@ class YoloDetector:
 
 
 class BlobDetector:
-    """Dependency-free fallback detector:
-       thermal mode -> Otsu threshold on heat intensity
-       rgb mode     -> MOG2 motion segmentation
-    Extremely reliable on the built-in demo scene."""
+    """thermal mode -> Otsu on RAW HEAT channel (colormap-independent)
+       rgb mode     -> MOG2 motion segmentation"""
 
     def __init__(self, mode: str, min_area_frac=0.0018, max_area_frac=0.55):
         self.mode = mode
@@ -212,16 +188,18 @@ class BlobDetector:
                                                          detectShadows=False)
                       if mode == "rgb" else None)
 
-    def detect(self, frame: np.ndarray) -> List[Detection]:
+    def detect(self, frame: np.ndarray, heat: np.ndarray = None) -> List[Detection]:
         h, w = frame.shape[:2]
         min_area = max(250, int(self.min_area_frac * w * h))
         max_area = int(self.max_area_frac * w * h)
 
         if self.mode == "thermal":
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            gray = cv2.GaussianBlur(gray, (5, 5), 0)
+            gray = heat if heat is not None else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             thr, mask = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-            if thr < 60:               # nothing "hot" in view
+            if thr < 30:   # degenerate split -> fall back to fixed threshold
+                thr, mask = cv2.threshold(gray, 60, 255, cv2.THRESH_BINARY)
+            coverage = float(mask.mean()) / 255.0
+            if coverage < 0.002 or coverage > 0.60:   # nothing hot, or everything hot
                 return []
         else:
             mask = self.bgsub.apply(frame)
@@ -243,9 +221,6 @@ class BlobDetector:
         return dets
 
 
-# ----------------------------------------------------------------------------
-# rgb_detector.py / thermal_detector.py factory
-# ----------------------------------------------------------------------------
 def build_detectors(src_mode: str, det_choice: str):
     warnings: List[str] = []
     use_yolo = (det_choice == "YOLO11n") or (det_choice == "Auto" and src_mode == "webcam")
@@ -255,7 +230,7 @@ def build_detectors(src_mode: str, det_choice: str):
                             f"falling back to heuristic blob detector.")
         else:
             try:
-                model = YOLO("yolo11n.pt")   # auto-downloads once, no API key
+                model = YOLO("yolo11n.pt")
                 return (YoloDetector(model, "rgb"), YoloDetector(model, "thermal"),
                         "YOLO11n (ultralytics)", warnings)
             except Exception as e:
@@ -267,7 +242,7 @@ def build_detectors(src_mode: str, det_choice: str):
 
 
 # ----------------------------------------------------------------------------
-# tracker.py : ByteTrack-style two-stage association
+# ByteTrack-style tracker (min_hits=1 -> IDs visible immediately)
 # ----------------------------------------------------------------------------
 _ID_COUNTER = count(1)
 
@@ -339,11 +314,8 @@ def associate(tracks, dets, iou_thr):
 
 
 class ByteTracker:
-    """ByteTrack-style: high-score association first, then low-score second
-    pass to rescue occluded tracks; constant-velocity motion model."""
-
     def __init__(self, high_thresh=0.45, low_thresh=0.12, match_iou=0.22,
-                 max_age=22, min_hits=2):
+                 max_age=22, min_hits=1):
         self.high_thresh = high_thresh
         self.low_thresh = low_thresh
         self.match_iou = match_iou
@@ -374,19 +346,15 @@ class ByteTracker:
 
 
 # ----------------------------------------------------------------------------
-# fusion.py : late fusion with homography alignment
+# Late fusion
 # ----------------------------------------------------------------------------
 class FusionEngine:
     def __init__(self, iou_thr=0.30):
         self.iou_thr = iou_thr
         self.last_stats = {"fused": 0, "thermal_only": 0, "rgb_only": 0}
 
-    def fuse(self, rgb_dets: List[Detection], thermal_dets: List[Detection],
-             calib: Calibrator) -> List[Detection]:
-        # 1) align thermal boxes into RGB frame
+    def fuse(self, rgb_dets, thermal_dets, calib: Calibrator) -> List[Detection]:
         th_boxes = [calib.warp(d.box) for d in thermal_dets]
-
-        # 2) greedy IoU matching
         pairs = []
         for ri, rd in enumerate(rgb_dets):
             for ti, tb in enumerate(th_boxes):
@@ -406,11 +374,9 @@ class FusionEngine:
             c1, c2 = rd.conf, thermal_dets[ti].conf
             wsum = max(1e-6, c1 + c2)
             merged = [(c1 * b1[k] + c2 * b2[k]) / wsum for k in range(4)]
-            conf = min(0.99, 1.0 - (1.0 - c1) * (1.0 - c2))   # boosted confidence
-            out.append(Detection(merged[0], merged[1], merged[2], merged[3],
-                                 conf, source="fused"))
+            conf = min(0.99, 1.0 - (1.0 - c1) * (1.0 - c2))
+            out.append(Detection(merged[0], merged[1], merged[2], merged[3], conf, source="fused"))
 
-        # 3) keep unmatched from EITHER modality (thermal-only matters at night)
         for ri, rd in enumerate(rgb_dets):
             if ri not in used_r:
                 out.append(Detection(rd.x1, rd.y1, rd.x2, rd.y2, rd.conf, source="rgb"))
@@ -428,11 +394,9 @@ class FusionEngine:
 
 
 # ----------------------------------------------------------------------------
-# Demo data : synthetic animated scene (auto-loaded, no hardware needed)
+# Synthetic demo scene
 # ----------------------------------------------------------------------------
 class SyntheticDemoScene:
-    """A synthetic room with three walking 'people' (bright heat signatures)."""
-
     def __init__(self, w=FRAME_W, h=FRAME_H, seed=11):
         self.w, self.h = w, h
         self.actors = [
@@ -485,7 +449,7 @@ class SyntheticDemoScene:
 
 
 # ----------------------------------------------------------------------------
-# visualization.py helpers
+# Visualization helpers
 # ----------------------------------------------------------------------------
 def bgr2rgb(img):
     return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
@@ -495,7 +459,7 @@ def darken_frame(frame, factor):
     if factor >= 0.999:
         return frame
     out = frame.astype(np.float32) * float(factor)
-    out[..., 0] *= 1.25                      # slight blue cast (BGR)
+    out[..., 0] *= 1.25
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
@@ -511,6 +475,13 @@ def bottom_text(img, text, color=(200, 230, 255)):
     h = img.shape[0]
     cv2.putText(img, text, (8, h - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 3, cv2.LINE_AA)
     cv2.putText(img, text, (8, h - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1, cv2.LINE_AA)
+
+
+def corner_text(img, text, color=(255, 255, 255)):
+    w = img.shape[1]
+    (tw, _), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+    cv2.putText(img, text, (w - tw - 10, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 3, cv2.LINE_AA)
+    cv2.putText(img, text, (w - tw - 10, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, cv2.LINE_AA)
 
 
 def put_label(img, text, org, color):
@@ -531,17 +502,18 @@ def draw_tracks(img, tracks, fixed_color=None):
 
 
 def draw_panels(frame_full, rgb_stream, thermal_img, rgb_tracks, th_tracks,
-                fu_tracks, stats, night):
+                fu_tracks, stats, night, n_rgb_dets, n_th_dets):
     p_rgb = rgb_stream.copy()
-    top_bar(p_rgb, "RGB CAMERA" + ("  |  LOW-LIGHT STRESS TEST" if night else ""),
-            bg=(20, 30, 55))
+    top_bar(p_rgb, "RGB CAMERA" + ("  |  LOW-LIGHT STRESS TEST" if night else ""), bg=(20, 30, 55))
     draw_tracks(p_rgb, rgb_tracks, fixed_color=COLOR_RGB_ONLY)
+    corner_text(p_rgb, f"dets: {n_rgb_dets}  tracks: {len(rgb_tracks)}")
     if night:
         bottom_text(p_rgb, "RGB severely degraded - detector expected to fail", (120, 160, 255))
 
     p_th = thermal_img.copy()
     top_bar(p_th, "THERMAL FEED", bg=(40, 20, 20))
     draw_tracks(p_th, th_tracks, fixed_color=COLOR_THERMAL_ONLY)
+    corner_text(p_th, f"dets: {n_th_dets}  tracks: {len(th_tracks)}")
     bottom_text(p_th, "SIMULATED THERMAL (colormap) - DEMO ONLY, not a real sensor", (140, 200, 255))
 
     p_fu = rgb_stream.copy()
@@ -563,9 +535,6 @@ def error_frame(msg):
     return img
 
 
-# ----------------------------------------------------------------------------
-# Webcam capture
-# ----------------------------------------------------------------------------
 def read_webcam():
     cap = st.session_state.get("cap")
     if cap is None or not cap.isOpened():
@@ -580,7 +549,7 @@ def read_webcam():
 
 
 # ----------------------------------------------------------------------------
-# 2-minute demo video exporter (scripted: lights on -> darkness -> lights on)
+# Demo video exporter
 # ----------------------------------------------------------------------------
 def darkness_at(t, total):
     a, b = 0.30 * total, 0.36 * total
@@ -619,7 +588,7 @@ def render_demo_video(seconds=120, fps=15, progress_cb=None):
     fusion, calib = FusionEngine(0.30), Calibrator()
 
     t = 0.0
-    for _ in range(60):                       # warm up motion model
+    for _ in range(60):
         t += 1.0 / fps
         rgb_det.detect(scene.render(t))
 
@@ -634,17 +603,17 @@ def render_demo_video(seconds=120, fps=15, progress_cb=None):
         frame = scene.render(t)
         k = darkness_at(rt, seconds)
         rgb_stream = frame if k >= 0.999 else darken_frame(frame, k)
-        thermal_img = tsim.render(frame)
+        thermal_img, heat_gray = tsim.render(frame, return_heat=True)
 
         rgb_dets = rgb_det.detect(rgb_stream)
-        th_dets = th_det.detect(thermal_img)
+        th_dets = th_det.detect(thermal_img, heat=heat_gray)
         fused = fusion.fuse(rgb_dets, th_dets, calib)
         rt_rgb = trk_rgb.update(rgb_dets)
         rt_th = trk_th.update(th_dets)
         rt_fu = trk_fu.update(fused)
 
         panels = draw_panels(frame, rgb_stream, thermal_img, rt_rgb, rt_th, rt_fu,
-                             fusion.last_stats, k < 0.5)
+                             fusion.last_stats, k < 0.5, len(rgb_dets), len(th_dets))
         triple = np.hstack([panels["rgb"], panels["th"], panels["fu"]])
         bar = np.zeros((26, W3, 3), np.uint8)
         bar[:] = (18, 18, 22)
@@ -661,7 +630,7 @@ def render_demo_video(seconds=120, fps=15, progress_cb=None):
 
 
 # ----------------------------------------------------------------------------
-# Streamlit state + context
+# State + context
 # ----------------------------------------------------------------------------
 def ss_init():
     ss = st.session_state
@@ -678,6 +647,7 @@ def ss_init():
     ss.setdefault("video_bytes", None)
     ss.setdefault("video_name", "")
     ss.setdefault("warnings", [])
+    ss.setdefault("diag", "_no data yet_")
 
 
 def ensure_context():
@@ -707,7 +677,7 @@ def ensure_context():
 
     if ss.src_mode == "demo" and isinstance(rgb_det, BlobDetector):
         t = 0.0
-        for _ in range(50):                    # warm up MOG2 before showing frames
+        for _ in range(50):
             t += 1.0 / TARGET_FPS
             rgb_det.detect(ctx["scene"].render(t))
         ss["sim_t"] = t
@@ -751,19 +721,19 @@ def run_chunk(ctx):
             ss["status_ph"].error("Webcam unavailable — switch to the built-in demo scene.")
             break
 
-        thermal_img = ctx["thermal_sim"].render(frame_full)     # thermal ignores 'night'
+        thermal_img, heat_gray = ctx["thermal_sim"].render(frame_full, return_heat=True)
         rgb_stream = darken_frame(frame_full, NIGHT_FACTOR) if ss.night else frame_full
 
         rgb_dets = ctx["rgb_det"].detect(rgb_stream)
-        th_dets = ctx["th_det"].detect(thermal_img)
+        th_dets = ctx["th_det"].detect(thermal_img, heat=heat_gray)
         fused = ctx["fusion"].fuse(rgb_dets, th_dets, ctx["calib"])
 
         rt_rgb = ctx["trk_rgb"].update(rgb_dets)
         rt_th = ctx["trk_th"].update(th_dets)
         rt_fu = ctx["trk_fu"].update(fused)
 
-        panels = draw_panels(frame_full, rgb_stream, thermal_img, rt_rgb, rt_th,
-                             rt_fu, ctx["fusion"].last_stats, ss.night)
+        panels = draw_panels(frame_full, rgb_stream, thermal_img, rt_rgb, rt_th, rt_fu,
+                             ctx["fusion"].last_stats, ss.night, len(rgb_dets), len(th_dets))
         ss["last_panels"] = panels
         ss["ph"]["rgb"].image(bgr2rgb(panels["rgb"]), use_container_width=True)
         ss["ph"]["th"].image(bgr2rgb(panels["th"]), use_container_width=True)
@@ -775,13 +745,21 @@ def run_chunk(ctx):
         fps_ema = inst if fps_ema <= 0 else 0.9 * fps_ema + 0.1 * inst
         ss["fps_ema"] = fps_ema
 
-        # update the status line every frame (no layout shift, always visible)
         stats = ctx["fusion"].last_stats
         mode = "🌙 NIGHT (RGB degraded)" if ss.night else "☀ normal lighting"
         ss["status_ph"].markdown(
-            f"**FPS** {fps_ema:0.0f} · **frame** {ss['frame_i']} · "
-            f"**detector** {ctx['det_name']} · 🟩 fused {stats['fused']} · "
-            f"🟦 thermal-only {stats['thermal_only']} · 🟨 RGB-only {stats['rgb_only']} · {mode}"
+            f"**FPS** {fps_ema:0.0f} · **frame** {ss['frame_i']} · **detector** {ctx['det_name']} · "
+            f"RGB dets **{len(rgb_dets)}** · TH dets **{len(th_dets)}** · "
+            f"🟩 fused {stats['fused']} · 🟦 thermal-only {stats['thermal_only']} · "
+            f"🟨 RGB-only {stats['rgb_only']} · {mode}"
+        )
+        ss["diag"] = (
+            f"- source: **{ss.src_mode}**, detector: **{ctx['det_name']}**\n"
+            f"- RGB detections: **{len(rgb_dets)}**, Thermal detections: **{len(th_dets)}**\n"
+            f"- fused: **{stats['fused']}**, thermal-only: **{stats['thermal_only']}**, rgb-only: **{stats['rgb_only']}**\n"
+            f"- active tracks — RGB: **{len(rt_rgb)}**, Thermal: **{len(rt_th)}**, Fused: **{len(rt_fu)}**\n"
+            f"- fusion IoU thr: {ctx['fusion'].iou_thr}, tracker conf thr: {ctx['trk_fu'].high_thresh}\n"
+            f"- IDs are shown as soon as a track has ≥1 hit (min_hits=1)."
         )
 
         if dt < FRAME_BUDGET:
@@ -803,7 +781,6 @@ def show_paused():
 
 
 def inject_key_handler():
-    """Best-effort: pressing 'D' clicks the night-mode checkbox."""
     st.components.v1.html(
         """
         <script>
@@ -835,7 +812,7 @@ def inject_key_handler():
 def rerun():
     try:
         st.rerun()
-    except AttributeError:  # very old Streamlit
+    except AttributeError:
         st.experimental_rerun()
 
 
@@ -863,9 +840,12 @@ with st.sidebar:
     if b2.button("♻ Reset trackers"):
         st.session_state.rebuild = True
 
+    with st.expander("🩺 Diagnostics", expanded=False):
+        st.caption("Shows exactly where the pipeline stands (updates every ~3s).")
+        st.markdown(st.session_state.get("diag", "_no data yet_"))
+
     with st.expander("🎥 Export 2-minute demo video", expanded=False):
-        st.caption("Renders the scripted demo (lights on → lights fail → total darkness → "
-                   "lights restored) and gives you a downloadable MP4.")
+        st.caption("Renders the scripted demo and gives you a downloadable MP4.")
         st.slider("Duration (s)", 30, 180, 120, 15, key="vid_secs")
         if st.button("⏺ Render demo video"):
             prog = st.progress(0.0)
@@ -909,16 +889,13 @@ with st.sidebar:
         st.markdown(
             """
 **Pipeline (classes map to the modular layout):**
-- `SyntheticDemoScene` — auto-loaded demo data (no hardware needed)
-- `ThermalSimulator` — RGB → pseudo-thermal (JET/INFERNO + dark-region inversion). *Simulated, demo only.* → `thermal_detector.py`
-- `YoloDetector` / `BlobDetector` — independent per-modality detectors → `rgb_detector.py` / `thermal_detector.py`
-- `Calibrator` — 4+ point homography, thermal→RGB alignment → `calibration.py`
-- `FusionEngine` — late fusion: IoU match → merge + confidence boost; unmatched boxes from either modality kept → `fusion.py`
-- `ByteTracker` — ByteTrack-style two-stage association with persistent IDs → `tracker.py`
+- `SyntheticDemoScene` — auto-loaded demo data
+- `ThermalSimulator` — RGB → pseudo-thermal (simulated, demo only) → `thermal_detector.py`
+- `YoloDetector` / `BlobDetector` → `rgb_detector.py` / `thermal_detector.py`
+- `Calibrator` — homography alignment → `calibration.py`
+- `FusionEngine` — late fusion → `fusion.py`
+- `ByteTracker` — ByteTrack-style IDs → `tracker.py`
 - draw helpers → `visualization.py`
-
-**Disclaimer:** the thermal feed is a colormap simulation for demonstration;
-with a real thermal camera, feed its frames in via the webcam path or a file.
             """
         )
 
