@@ -26,12 +26,11 @@ from __future__ import annotations
 
 import math
 import os
-import random
 import tempfile
 import time
 from dataclasses import dataclass
 from itertools import count
-from typing import List, Optional, Tuple
+from typing import List, Tuple
 
 import cv2
 import numpy as np
@@ -54,7 +53,7 @@ st.set_page_config(page_title="Thermal+RGB Fusion Tracker", page_icon="🔥", la
 FRAME_W, FRAME_H = 640, 360
 TARGET_FPS = 15
 FRAME_BUDGET = 1.0 / TARGET_FPS
-CHUNK_FRAMES = 16          # frames rendered per Streamlit rerun (~1s chunks)
+CHUNK_FRAMES = 45          # ~3s per Streamlit rerun -> far less flicker/jumping
 NIGHT_FACTOR = 0.035       # RGB gain in low-light stress test
 
 # BGR colors: green = fused/both, blue = thermal-only, yellow = RGB-only
@@ -421,7 +420,7 @@ class FusionEngine:
                 out.append(Detection(wb[0], wb[1], wb[2], wb[3], td.conf, source="thermal"))
 
         self.last_stats = {
-            "fused": len(pairs) and sum(1 for d in out if d.source == "fused"),
+            "fused": sum(1 for d in out if d.source == "fused"),
             "thermal_only": len(thermal_dets) - len(used_t),
             "rgb_only": len(rgb_dets) - len(used_r),
         }
@@ -776,14 +775,14 @@ def run_chunk(ctx):
         fps_ema = inst if fps_ema <= 0 else 0.9 * fps_ema + 0.1 * inst
         ss["fps_ema"] = fps_ema
 
-        if ss["frame_i"] % 4 == 0:
-            stats = ctx["fusion"].last_stats
-            mode = "🌙 NIGHT (RGB degraded)" if ss.night else "☀ normal lighting"
-            ss["status_ph"].markdown(
-                f"**FPS** {fps_ema:0.0f} · **frame** {ss['frame_i']} · "
-                f"**detector** {ctx['det_name']} · 🟩 fused {stats['fused']} · "
-                f"🟦 thermal-only {stats['thermal_only']} · 🟨 RGB-only {stats['rgb_only']} · {mode}"
-            )
+        # update the status line every frame (no layout shift, always visible)
+        stats = ctx["fusion"].last_stats
+        mode = "🌙 NIGHT (RGB degraded)" if ss.night else "☀ normal lighting"
+        ss["status_ph"].markdown(
+            f"**FPS** {fps_ema:0.0f} · **frame** {ss['frame_i']} · "
+            f"**detector** {ctx['det_name']} · 🟩 fused {stats['fused']} · "
+            f"🟦 thermal-only {stats['thermal_only']} · 🟨 RGB-only {stats['rgb_only']} · {mode}"
+        )
 
         if dt < FRAME_BUDGET:
             time.sleep(FRAME_BUDGET - dt)
@@ -857,8 +856,10 @@ with st.sidebar:
     st.slider("Tracker confidence threshold", 0.20, 0.70, 0.45, 0.05, key="conf_thr")
 
     b1, b2 = st.columns(2)
-    if b1.button("⏯ Pause/Resume"):
+    pause_label = "⏸ Pause" if st.session_state.running else "▶ Resume"
+    if b1.button(pause_label):
         st.session_state.running = not st.session_state.running
+        rerun()
     if b2.button("♻ Reset trackers"):
         st.session_state.rebuild = True
 
